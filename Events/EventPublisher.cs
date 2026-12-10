@@ -11,7 +11,7 @@ namespace GpsTrackerProtocol.Events;
 
 /// <summary>
 /// In-process, thread-safe implementation of <see cref="IEventPublisher"/>.
-/// Handlers are stored per event type and invoked synchronously under a lock when an event is published.
+/// Handlers are stored per event type; publishing snapshots the handler list under a lock and then awaits the handlers outside it.
 /// </summary>
 public class EventPublisher : IEventPublisher
 {
@@ -45,28 +45,36 @@ public class EventPublisher : IEventPublisher
 
         _logger.LogInformation("Publishing event: {EventType} (ID: {EventId})", typeof(T).Name, @event.EventId);
 
+        Delegate[] snapshot;
         lock (_lock)
         {
-            if (!_subscribers.TryGetValue(typeof(T), out var handlers))
+            if (!_subscribers.TryGetValue(typeof(T), out var handlers) || handlers.Count == 0)
             {
                 _logger.LogDebug("No subscribers for event type: {EventType}", typeof(T).Name);
                 return;
             }
 
-            var tasks = handlers.Select(handler =>
-            {
-                try
-                {
-                    return ((Func<T, Task>)handler)(@event);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Error in event handler for {EventType}", typeof(T).Name);
-                    return Task.CompletedTask;
-                }
-            });
+            snapshot = handlers.ToArray();
+        }
 
-            Task.WaitAll(tasks.ToArray());
+        var tasks = new Task[snapshot.Length];
+        for (var i = 0; i < snapshot.Length; i++)
+        {
+            tasks[i] = InvokeHandlerAsync((Func<T, Task>)snapshot[i], @event);
+        }
+
+        await Task.WhenAll(tasks).ConfigureAwait(false);
+    }
+
+    private async Task InvokeHandlerAsync<T>(Func<T, Task> handler, T @event) where T : IDomainEvent
+    {
+        try
+        {
+            await handler(@event).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error in event handler for {EventType}", typeof(T).Name);
         }
     }
 
@@ -92,18 +100,20 @@ public class EventPublisher : IEventPublisher
             _subscribers[eventType].Add(handler);
             _logger.LogInformation("Subscriber added for event: {EventType}", eventType.Name);
 
-            return new Unsubscriber<T>(_subscribers, eventType, handler);
+            return new Unsubscriber<T>(_lock, _subscribers, eventType, handler);
         }
     }
 
     private class Unsubscriber<T> : IDisposable where T : IDomainEvent
     {
+        private readonly object _gate;
         private readonly Dictionary<Type, List<Delegate>> _subscribers;
         private readonly Type _eventType;
         private readonly Delegate _handler;
 
-        public Unsubscriber(Dictionary<Type, List<Delegate>> subscribers, Type eventType, Delegate handler)
+        public Unsubscriber(object gate, Dictionary<Type, List<Delegate>> subscribers, Type eventType, Delegate handler)
         {
+            _gate = gate;
             _subscribers = subscribers;
             _eventType = eventType;
             _handler = handler;
@@ -111,7 +121,7 @@ public class EventPublisher : IEventPublisher
 
         public void Dispose()
         {
-            lock (_subscribers)
+            lock (_gate)
             {
                 if (_subscribers.TryGetValue(_eventType, out var handlers))
                 {
