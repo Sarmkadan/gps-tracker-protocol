@@ -195,7 +195,7 @@ var detector = new ProtocolAutoDetector(
     NullLogger<ProtocolAutoDetector>.Instance);
 var parser = new ProtocolParser(decoder, detector, NullLogger<ProtocolParser>.Instance);
 
-// The full GT06 frame does not decode through ProtocolParser yet (see note)
+// Full GT06 frame: ProtocolParser reads the coordinates at offset 11 and the status word at 20-21
 var fullFrame = parser.Parse(gt06Frame, ProtocolType.GT06);
 Console.WriteLine($"ProtocolParser GT06 frame: success={fullFrame.IsSuccess} error={fullFrame.Error?.ErrorCode}");
 
@@ -217,7 +217,7 @@ Output:
 
 ```
 GT06 lat=24.566933 lon=48.039227
-ProtocolParser GT06 frame: success=False error=DECODE_FAILED
+ProtocolParser GT06 frame: success=True error=
 TK103 lat=40.712800 lon=-74.006000
 ```
 
@@ -226,8 +226,6 @@ The TK103 input is the ASCII text `4042.7680,N,07400.3600,W`, which is `34 30 34
 Notes:
 
 - **Decoded fields.** The decoder sets `Latitude` and `Longitude` only. `Timestamp` is the decode time (`DateTime.UtcNow`), not the time in the frame. `Speed`, `Altitude`, `DeviceId` and `Protocol` stay at their defaults, so set them yourself if you need them.
-- **Hemisphere is not applied to GT06.** `DecodeGt06Position` ignores the N/S and E/W status bits, so GT06 coordinates are always positive. Trackers south of the equator or west of Greenwich will report the wrong sign until this is fixed.
-- **Full GT06 frames fail in `ProtocolParser`.** `ProtocolParser` passes the whole frame to `DecodeGt06Position`, which reads coordinates from offset 0, so it returns `DECODE_FAILED`. Call `PositionDecoder.DecodeGt06Position(frame, offset: 11)` directly for GT06, as shown above.
 - **`Gt06ProtocolParser` layout.** The parser reads a 0x12 location frame at fixed offsets: datetime at 4-9 (year is years since 2000), latitude at 11-14 and longitude at 15-18 (each a big-endian value divided by 1,800,000 to get degrees), speed at 19 (one byte, km/h), and course/status at 20-21 (big-endian 16-bit). In course/status, bit 10 is set for North, bit 11 is set for West, and bits 0-9 are the course in degrees. The declared length byte means the frame is declared + 5 bytes long. The device ID is not in the 0x12 frame, so the parser sets `DeviceId` to `"unknown"`. A datetime that is not a valid date returns the `INVALID_TIMESTAMP` failure.
 - **Auto-detection and TK103.** `Parse(bytes)` without a protocol detects TK103 only from a leading `(`, which the segment format above does not have. Pass `ProtocolType.TK103` explicitly.
 

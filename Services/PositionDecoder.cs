@@ -17,6 +17,11 @@ using GpsTrackerProtocol.Utilities;
 /// </summary>
 public class PositionDecoder
 {
+    private const ushort GT06_NORTH_BIT = 0x0400;
+    private const ushort GT06_WEST_BIT = 0x0800;
+    private const int GT06_LOCATION_OFFSET = 11;
+    private const int GT06_STATUS_OFFSET = 20;
+
     private readonly ILogger<PositionDecoder> _logger;
 
     /// <summary>
@@ -34,8 +39,13 @@ public class PositionDecoder
     /// </summary>
     /// <param name="payload">Raw payload bytes starting at the coordinate offset.</param>
     /// <param name="offset">Byte offset where latitude begins.</param>
+    /// <param name="courseStatus">
+    /// Big-endian 16-bit course/status word of the frame. When supplied, bit 10 clear makes
+    /// latitude negative (south) and bit 11 set makes longitude negative (west). When null,
+    /// both values are returned as positive, as before.
+    /// </param>
     /// <returns>A parsed <see cref="LocationData"/> or null if the payload is too short.</returns>
-    public LocationData? DecodeGt06Position(byte[] payload, int offset = 0)
+    public LocationData? DecodeGt06Position(byte[] payload, int offset = 0, ushort? courseStatus = null)
     {
         if (payload.Length < offset + 8)
         {
@@ -50,6 +60,12 @@ public class PositionDecoder
 
         double latitude = rawLat / 1_800_000.0;
         double longitude = rawLon / 1_800_000.0;
+
+        if (courseStatus is ushort status)
+        {
+            if ((status & GT06_NORTH_BIT) == 0) latitude = -latitude;
+            if ((status & GT06_WEST_BIT) != 0) longitude = -longitude;
+        }
 
         if (!GpsUtilities.IsValidCoordinate(latitude, longitude))
         {
@@ -123,7 +139,7 @@ public class PositionDecoder
     {
         return frame.Protocol switch
         {
-            ProtocolType.GT06 => DecodeGt06Position(frame.RawData),
+            ProtocolType.GT06 => DecodeGt06Frame(frame.RawData),
             ProtocolType.H02 => DecodeH02Position(
                 System.Text.Encoding.ASCII.GetString(frame.RawData), 'N',
                 string.Empty, 'E'),
@@ -131,6 +147,20 @@ public class PositionDecoder
                 System.Text.Encoding.ASCII.GetString(frame.RawData)),
             _ => LogAndReturnNull(frame.Protocol)
         };
+    }
+
+    private LocationData? DecodeGt06Frame(byte[] raw)
+    {
+        // Standard 0x78 0x78 packet: latitude at byte 11, course/status at bytes 20-21.
+        if (raw.Length >= 2 && raw[0] == 0x78 && raw[1] == 0x78)
+        {
+            ushort? status = raw.Length >= GT06_STATUS_OFFSET + 2
+                ? (ushort)((raw[GT06_STATUS_OFFSET] << 8) | raw[GT06_STATUS_OFFSET + 1])
+                : null;
+            return DecodeGt06Position(raw, GT06_LOCATION_OFFSET, status);
+        }
+
+        return DecodeGt06Position(raw);
     }
 
     private LocationData? LogAndReturnNull(ProtocolType protocol)
