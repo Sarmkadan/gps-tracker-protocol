@@ -5,13 +5,16 @@
 // End-to-end integration tests for RealTimeGpsServer TCP listener
 // =============================================================================
 
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using FluentAssertions;
 using GpsTrackerProtocol.Domain;
 using GpsTrackerProtocol.Domain.Models;
 using GpsTrackerProtocol.Services;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace GpsTrackerProtocol.Tests.Services;
@@ -362,5 +365,126 @@ public class RealTimeGpsServerIntegrationTests : IAsyncLifetime
 
         // Assert
         await Task.Delay(1000, _testTimeoutCts.Token);
+    }
+
+    [Fact]
+    public async Task TcpListener_FrameSplitAcrossWritesWithDelay_ShouldStorePosition()
+    {
+        // Arrange
+        const string deviceId = "77001";
+        await RegisterDeviceAsync(deviceId);
+        var frame = CreateServerLayoutGt06Frame(deviceId, 11.1234, 22.5678);
+        var splitPoint = frame.Length / 2;
+
+        // Act - First half, pause so the server reads it alone, then the rest
+        using var client = new TcpClient();
+        await client.ConnectAsync("127.0.0.1", _tcpPort, _testTimeoutCts.Token);
+        using var stream = client.GetStream();
+
+        await stream.WriteAsync(frame.AsMemory(0, splitPoint), _testTimeoutCts.Token);
+        await stream.FlushAsync(_testTimeoutCts.Token);
+        await Task.Delay(200, _testTimeoutCts.Token);
+
+        await stream.WriteAsync(frame.AsMemory(splitPoint), _testTimeoutCts.Token);
+        await stream.FlushAsync(_testTimeoutCts.Token);
+
+        // Assert - exactly one position, stored from the reassembled frame
+        var history = await WaitForLocationsAsync(deviceId, expectedCount: 1);
+        history.Should().ContainSingle();
+        Math.Round(history[0].Latitude, 4).Should().Be(11.1234);
+        Math.Round(history[0].Longitude, 4).Should().Be(22.5678);
+    }
+
+    [Fact]
+    public async Task TcpListener_TwoFramesInOneWrite_ShouldStoreBoth()
+    {
+        // Arrange
+        const string deviceId = "77002";
+        await RegisterDeviceAsync(deviceId);
+        var first = CreateServerLayoutGt06Frame(deviceId, 11.1234, 22.5678);
+        var second = CreateServerLayoutGt06Frame(deviceId, 33.4567, 44.8901);
+        var combined = first.Concat(second).ToArray();
+
+        // Act - Both frames arrive in a single TCP write
+        await SendFrameAsync("127.0.0.1", _tcpPort, combined, _testTimeoutCts.Token);
+
+        // Assert - neither frame is lost
+        var history = await WaitForLocationsAsync(deviceId, expectedCount: 2);
+        history.Should().HaveCount(2);
+        history.Select(l => Math.Round(l.Latitude, 4)).Should().BeEquivalentTo(new[] { 11.1234, 33.4567 });
+        history.Select(l => Math.Round(l.Longitude, 4)).Should().BeEquivalentTo(new[] { 22.5678, 44.8901 });
+    }
+
+    /// <summary>
+    /// Creates a 31-byte GT06 location frame (declared length 24, so 24 + 7 bytes) laid out
+    /// the way <c>ProtocolParserService</c> reads it: device ID at 4..8, latitude at 11,
+    /// longitude at 15, status at 20 (bit 2 = north), satellites at 23, checksum at 28.
+    /// Timestamp bytes are left as ASCII digits so the parser falls back to the receive time.
+    /// </summary>
+    private static byte[] CreateServerLayoutGt06Frame(string deviceId, double latitude, double longitude)
+    {
+        var frame = new byte[31];
+        frame[0] = 0x78;
+        frame[1] = 0x78;
+        frame[2] = 0x18;
+        frame[3] = 0x12;
+        Encoding.ASCII.GetBytes(deviceId).CopyTo(frame, 4);
+        BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(11), (uint)Math.Round(latitude * 1_800_000));
+        BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(15), (uint)Math.Round(longitude * 1_800_000));
+        frame[20] = 0x04;
+        frame[23] = 8;
+
+        byte checksum = 0;
+        for (int i = 2; i <= 27; i++)
+        {
+            checksum ^= frame[i];
+        }
+        frame[28] = checksum;
+        frame[29] = 0x0D;
+        frame[30] = 0x0A;
+        return frame;
+    }
+
+    /// <summary>
+    /// Registers a device with the server's own DI container. The server keeps its
+    /// container private, so it is read through reflection.
+    /// </summary>
+    private async Task RegisterDeviceAsync(string deviceId)
+    {
+        var deviceService = GetServerServices().GetRequiredService<IDeviceService>();
+        await deviceService.RegisterDeviceAsync(new Device
+        {
+            Id = deviceId,
+            Imei = "490154203237518",
+            DeviceName = $"Test device {deviceId}"
+        }, _testTimeoutCts.Token);
+    }
+
+    /// <summary>
+    /// Polls the server's location store until the expected number of positions exists
+    /// for the device, or a short deadline passes, and returns whatever was stored.
+    /// </summary>
+    private async Task<List<LocationData>> WaitForLocationsAsync(string deviceId, int expectedCount)
+    {
+        var locationService = GetServerServices().GetRequiredService<ILocationDataService>();
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+
+        while (true)
+        {
+            var history = (await locationService.GetLocationHistoryAsync(deviceId, 100, _testTimeoutCts.Token)).ToList();
+            if (history.Count >= expectedCount || DateTime.UtcNow > deadline)
+            {
+                return history;
+            }
+
+            await Task.Delay(50, _testTimeoutCts.Token);
+        }
+    }
+
+    private IServiceProvider GetServerServices()
+    {
+        var field = typeof(RealTimeGpsServer).GetField("_provider", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("RealTimeGpsServer._provider was not found.");
+        return (IServiceProvider)field.GetValue(_server)!;
     }
 }

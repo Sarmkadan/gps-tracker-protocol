@@ -129,6 +129,7 @@ public class RealTimeGpsServer
                 try
                 {
                     var buffer = new byte[_options.ReceiveBufferSize];
+                    var reassembler = new FrameReassembler();
                     while (!cancellationToken.IsCancellationRequested)
                     {
                         using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -147,8 +148,11 @@ public class RealTimeGpsServer
 
                         if (bytesRead == 0) break;
 
-                        var frameData = buffer[..bytesRead];
-                        await ProcessFrameAsync(frameData, remoteEndpoint?.Address?.ToString() ?? "Unknown").ConfigureAwait(false);
+                        var sourceAddress = remoteEndpoint?.Address?.ToString() ?? "Unknown";
+                        foreach (var frame in reassembler.ExtractFrames(buffer.AsSpan(0, bytesRead)))
+                        {
+                            await ProcessFrameAsync(frame.ToArray(), sourceAddress).ConfigureAwait(false);
+                        }
                     }
                 }
                 catch (IOException ex)
