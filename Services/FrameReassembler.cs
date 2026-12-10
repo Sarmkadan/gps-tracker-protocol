@@ -38,11 +38,14 @@ public sealed class FrameReassembler
     private const int BufferGrowthFactor = 2;
 
     // GT06 frame layout: [marker][marker][length][...][CR][LF]
+    // Extended (0x79 0x79) frames carry a 2-byte big-endian length: [79][79][len hi][len lo][...][CR][LF]
     private const int Gt06DoubledMarkerLength = 2;
     private const int Gt06HeaderLength = 3;
+    private const int Gt06ExtendedHeaderLength = 4;
     private const int Gt06SecondMarkerIndex = 1;
     private const int Gt06LengthFieldIndex = 2;
     private const int Gt06FramingOverhead = 7;
+    private const int Gt06ExtendedFramingOverhead = 8;
     private const int Gt06CrIndexFromEnd = 2;
     private const int Gt06LfIndexFromEnd = 1;
 
@@ -53,6 +56,9 @@ public sealed class FrameReassembler
     private byte[] _buffer = Array.Empty<byte>();
     private int _head;
     private int _count;
+
+    // Offset (relative to _head) up to which CRLF starts have already been checked.
+    private int _crLfScanOffset;
 
     /// <summary>
     /// Feeds a chunk of freshly-read socket bytes into the reassembler and
@@ -100,6 +106,7 @@ public sealed class FrameReassembler
     {
         _head = 0;
         _count = 0;
+        _crLfScanOffset = 0;
     }
 
     /// <summary>
@@ -129,13 +136,23 @@ public sealed class FrameReassembler
                     continue;
                 }
 
-                if (_count < Gt06HeaderLength)
-                    return false; // need the length byte
+                bool extended = marker == ProtocolConstants.GT06_EXTENDED_START_MARKER;
+                int headerLength = extended ? Gt06ExtendedHeaderLength : Gt06HeaderLength;
 
-                int declaredLength = _buffer[_head + Gt06LengthFieldIndex];
-                int totalLength = declaredLength + Gt06FramingOverhead;
+                if (_count < headerLength)
+                    return false; // need the full length field
 
-                if (totalLength < ProtocolConstants.GT06_MIN_FRAME_SIZE || totalLength > ProtocolConstants.GT06_MAX_FRAME_SIZE)
+                int declaredLength = extended
+                    ? (_buffer[_head + Gt06LengthFieldIndex] << 8) | _buffer[_head + Gt06LengthFieldIndex + 1]
+                    : _buffer[_head + Gt06LengthFieldIndex];
+                int totalLength = extended
+                    ? declaredLength + Gt06ExtendedFramingOverhead
+                    : declaredLength + Gt06FramingOverhead;
+                int maxFrameSize = extended
+                    ? ProtocolConstants.GT06_EXTENDED_MAX_FRAME_SIZE
+                    : ProtocolConstants.GT06_MAX_FRAME_SIZE;
+
+                if (totalLength < ProtocolConstants.GT06_MIN_FRAME_SIZE || totalLength > maxFrameSize)
                 {
                     DropBytes(1);
                     continue;
@@ -189,14 +206,20 @@ public sealed class FrameReassembler
     /// the H02 and TK103 text frame formats.
     /// </summary>
     /// <returns>The index of the <c>0x0D</c> byte, or -1 if no CRLF is buffered yet.</returns>
+    /// <remarks>
+    /// Resumes from <see cref="_crLfScanOffset"/> so that bytes already checked by an
+    /// earlier call are not rescanned. The last byte is always rechecked, because it
+    /// may be a <c>0x0D</c> whose <c>0x0A</c> has not arrived yet.
+    /// </remarks>
     private int FindCrLf()
     {
-        for (int i = 0; i < _count - 1; i++)
+        for (int i = _crLfScanOffset; i < _count - 1; i++)
         {
             if (_buffer[_head + i] == CarriageReturn && _buffer[_head + i + 1] == LineFeed)
                 return i;
         }
 
+        _crLfScanOffset = Math.Max(0, _count - 1);
         return -1;
     }
 
@@ -209,10 +232,15 @@ public sealed class FrameReassembler
     }
 
     /// <summary>Discards the first <paramref name="count"/> bytes of the buffer without yielding them.</summary>
+    /// <remarks>
+    /// The CRLF scan offset is shifted with the head rather than reset, so the bytes
+    /// already checked stay checked and only the dropped prefix is forgotten.
+    /// </remarks>
     private void DropBytes(int count)
     {
         _head += count;
         _count -= count;
+        _crLfScanOffset = Math.Max(0, _crLfScanOffset - count);
 
         if (_count == 0)
         {

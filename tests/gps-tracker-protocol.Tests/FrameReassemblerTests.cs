@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using GpsTrackerProtocol.Services;
 using Xunit;
 
@@ -277,6 +278,105 @@ namespace GpsTrackerProtocol.Tests
             var result2 = _reassembler.ExtractFrames(frame.Skip(5).ToArray());
             Assert.Single(result2);
             Assert.Equal(frame, result2.First().ToArray());
+        }
+
+        /// <summary>
+        /// Helper method to create an extended GT06 (0x79 0x79) frame with a 2-byte big-endian length field.
+        /// </summary>
+        /// <param name="totalLength">Total frame size in bytes, including the 8 bytes of framing overhead.</param>
+        /// <returns>A complete extended GT06 frame whose length field equals <paramref name="totalLength"/> - 8.</returns>
+        private static byte[] CreateGt06ExtendedFrame(int totalLength)
+        {
+            byte[] frame = new byte[totalLength];
+            int declaredLength = totalLength - 8;
+            frame[0] = ProtocolConstants.GT06_EXTENDED_START_MARKER; // 0x79
+            frame[1] = ProtocolConstants.GT06_EXTENDED_START_MARKER; // 0x79
+            frame[2] = (byte)(declaredLength >> 8);
+            frame[3] = (byte)(declaredLength & 0xFF);
+            frame[totalLength - 2] = ProtocolConstants.GT06_END_MARKER; // 0x0D
+            frame[totalLength - 1] = 0x0A;
+            return frame;
+        }
+
+        /// <summary>
+        /// Tests that an extended GT06 frame whose length needs both length bytes is yielded whole.
+        /// </summary>
+        [Fact]
+        public void ExtractFrames_ExtendedFrameWithTwoByteLength_YieldsFrame()
+        {
+            // Arrange: 300 bytes total -> length field 292 (0x0124), which a 1-byte read would misparse.
+            byte[] frame = CreateGt06ExtendedFrame(300);
+
+            // Act
+            var frames = _reassembler.ExtractFrames(frame);
+
+            // Assert
+            Assert.Single(frames);
+            Assert.Equal(frame, frames.First().ToArray());
+        }
+
+        /// <summary>
+        /// Tests that an extended GT06 frame split inside its header is reassembled once the length bytes arrive.
+        /// </summary>
+        /// <param name="splitIndex">Index at which the frame is cut into two reads.</param>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(2)]
+        [InlineData(3)]
+        [InlineData(4)]
+        public void ExtractFrames_ExtendedFrameSplitAcrossLengthBytes_IsReassembled(int splitIndex)
+        {
+            // Arrange
+            byte[] frame = CreateGt06ExtendedFrame(300);
+
+            // Act
+            var first = _reassembler.ExtractFrames(frame.AsSpan(0, splitIndex));
+            var second = _reassembler.ExtractFrames(frame.AsSpan(splitIndex));
+
+            // Assert
+            Assert.Empty(first);
+            Assert.Single(second);
+            Assert.Equal(frame, second.First().ToArray());
+        }
+
+        /// <summary>
+        /// Tests that an extended GT06 frame followed by a standard GT06 frame in one chunk yields both, in order.
+        /// </summary>
+        [Fact]
+        public void ExtractFrames_ExtendedFrameFollowedByStandardFrame_YieldsBothInOrder()
+        {
+            // Arrange
+            byte[] extended = CreateGt06ExtendedFrame(300);
+            byte[] standard = CreateGt06Frame(0);
+            byte[] combined = extended.Concat(standard).ToArray();
+
+            // Act
+            var frames = _reassembler.ExtractFrames(combined);
+
+            // Assert
+            Assert.Equal(2, frames.Count());
+            Assert.Equal(extended, frames.ElementAt(0).ToArray());
+            Assert.Equal(standard, frames.ElementAt(1).ToArray());
+        }
+
+        /// <summary>
+        /// Tests that an H02 text frame delivered one byte at a time is yielded only when its final LF arrives.
+        /// </summary>
+        [Fact]
+        public void ExtractFrames_H02FrameDeliveredByteByByte_YieldsFrameOnlyAfterCrLf()
+        {
+            // Arrange
+            byte[] frame = Encoding.ASCII.GetBytes("$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\r\n");
+
+            // Act & Assert
+            for (int i = 0; i < frame.Length - 1; i++)
+            {
+                Assert.Empty(_reassembler.ExtractFrames(frame.AsSpan(i, 1)));
+            }
+
+            var finalResult = _reassembler.ExtractFrames(frame.AsSpan(frame.Length - 1, 1));
+            Assert.Single(finalResult);
+            Assert.Equal(frame, finalResult.First().ToArray());
         }
     }
 }
