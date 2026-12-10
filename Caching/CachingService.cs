@@ -27,6 +27,12 @@ public class CachingService : ICachingService
     private readonly Dictionary<string, CacheEntry> _cache = new();
     private readonly ILogger<CachingService> _logger;
     private readonly object _lock = new();
+    private int _writesSinceSweep;
+
+    /// <summary>
+    /// Number of <see cref="Set{T}"/> calls between sweeps that remove expired entries.
+    /// </summary>
+    private const int SweepInterval = 256;
 
     public CachingService(ILogger<CachingService> logger)
     {
@@ -48,6 +54,12 @@ public class CachingService : ICachingService
             };
 
             _logger.LogDebug("Cache entry set: {Key}, TTL: {Ttl}s", key, ttl?.TotalSeconds ?? 0);
+
+            if (++_writesSinceSweep >= SweepInterval)
+            {
+                _writesSinceSweep = 0;
+                SweepExpiredLocked(DateTime.UtcNow);
+            }
         }
     }
 
@@ -58,11 +70,24 @@ public class CachingService : ICachingService
         {
             if (_cache.TryGetValue(key, out var entry))
             {
-                if (entry.ExpiresAt is null || entry.ExpiresAt > DateTime.UtcNow)
+                if (!IsExpired(entry, DateTime.UtcNow))
                 {
-                    value = (T)entry.Value;
-                    _logger.LogDebug("Cache hit: {Key}", key);
-                    return true;
+                    if (entry.Value is T typed)
+                    {
+                        value = typed;
+                        _logger.LogDebug("Cache hit: {Key}", key);
+                        return true;
+                    }
+
+                    // A stored null is a hit only when T itself can hold null.
+                    if (entry.Value is null && default(T) is null)
+                    {
+                        value = default!;
+                        _logger.LogDebug("Cache hit: {Key}", key);
+                        return true;
+                    }
+
+                    _logger.LogDebug("Cache type mismatch: {Key}", key);
                 }
                 else
                 {
@@ -100,9 +125,23 @@ public class CachingService : ICachingService
     {
         lock (_lock)
         {
-            return _cache.Keys.ToList();
+            var now = DateTime.UtcNow;
+            return _cache.Where(kv => !IsExpired(kv.Value, now)).Select(kv => kv.Key).ToList();
         }
     }
+
+    private void SweepExpiredLocked(DateTime now)
+    {
+        var expired = _cache.Where(kv => IsExpired(kv.Value, now)).Select(kv => kv.Key).ToList();
+        foreach (var key in expired)
+            _cache.Remove(key);
+
+        if (expired.Count > 0)
+            _logger.LogDebug("Cache sweep removed {Count} expired entries", expired.Count);
+    }
+
+    private static bool IsExpired(CacheEntry entry, DateTime now) =>
+        entry.ExpiresAt is not null && entry.ExpiresAt <= now;
 
     private class CacheEntry
     {
