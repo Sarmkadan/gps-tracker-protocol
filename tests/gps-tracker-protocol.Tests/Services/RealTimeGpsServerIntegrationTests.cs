@@ -46,12 +46,75 @@ public class RealTimeGpsServerIntegrationTests : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
-        _server?.Stop();
+        if (_server is not null)
+        {
+            await _server.DisposeAsync();
+        }
+
         _testTimeoutCts.Cancel();
         _testTimeoutCts.Dispose();
 
         // Allow time for cleanup
         await Task.Delay(100);
+    }
+
+    [Fact]
+    public async Task StopAsync_ShouldCloseConnectedClientAndComplete_WhenClientStillConnected()
+    {
+        // Arrange - a client that stays connected and has been served at least one frame
+        using var client = new TcpClient();
+        await client.ConnectAsync("127.0.0.1", _tcpPort, _testTimeoutCts.Token);
+        using var stream = client.GetStream();
+        await stream.WriteAsync(CreateGt06LoginFrame("12345"), _testTimeoutCts.Token);
+        await stream.FlushAsync(_testTimeoutCts.Token);
+        await Task.Delay(200, _testTimeoutCts.Token);
+
+        // Act
+        var stop = _server!.StopAsync(TimeSpan.FromSeconds(10));
+        await stop.WaitAsync(TimeSpan.FromSeconds(15));
+
+        // Assert - shutdown finished and the server closed the client socket (EOF or reset)
+        stop.IsCompletedSuccessfully.Should().BeTrue();
+
+        var buffer = new byte[16];
+        int bytesRead;
+        try
+        {
+            bytesRead = await stream.ReadAsync(buffer, _testTimeoutCts.Token);
+        }
+        catch (IOException)
+        {
+            bytesRead = 0;
+        }
+
+        bytesRead.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task StartAsync_ShouldThrowInvalidOperationException_WhenCalledTwice()
+    {
+        // Arrange - the fixture has already started the server
+        var act = () => _server!.StartAsync(_tcpPort, 0);
+
+        // Act & Assert
+        await act.Should().ThrowAsync<InvalidOperationException>();
+    }
+
+    [Fact]
+    public async Task StartAsync_ShouldThrowSocketException_WhenPortIsAlreadyInUse()
+    {
+        // Arrange - occupy a TCP port with another listener
+        using var occupier = new TcpListener(IPAddress.Any, 0);
+        occupier.Start();
+        var busyPort = ((IPEndPoint)occupier.LocalEndpoint).Port;
+
+        await using var server = new RealTimeGpsServer();
+
+        // Act
+        var act = () => server.StartAsync(busyPort, 0);
+
+        // Assert
+        await act.Should().ThrowAsync<SocketException>();
     }
 
     /// <summary>
