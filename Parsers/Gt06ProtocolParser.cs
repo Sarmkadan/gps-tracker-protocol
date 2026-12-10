@@ -108,7 +108,7 @@ public class Gt06ProtocolParser : IFrameParser<LocationData>, IProtocolParser
             }
 
             // Validate declared length against actual buffer size
-            int minimumRequiredLength = declaredLength + 7;
+            int minimumRequiredLength = declaredLength + 5;
             if (frameData.Length < minimumRequiredLength)
             {
                 return ParseResult<LocationData>.Failure(
@@ -121,23 +121,33 @@ public class Gt06ProtocolParser : IFrameParser<LocationData>, IProtocolParser
 
             var location = new LocationData
             {
-                DeviceId = ExtractDeviceId(frameData),
+                // The 0x12 location packet carries no device ID; the device is bound to the connection at login
+                DeviceId = "unknown",
                 Protocol = ProtocolType.GT06,
                 Timestamp = DateTime.UtcNow // Will be updated with extracted timestamp
             };
 
-            // Extract GPS data from specific byte positions with bounds checking
+            // Extract GPS data from specific byte positions with bounds checking.
+            // Layout: datetime 4-9, GPS info 10, latitude 11-14, longitude 15-18,
+            // speed 19 (1 byte), course/status 20-21 (16 bits, big-endian).
             if (frameData.Length >= 30)
             {
-                location.Timestamp = ExtractTimestamp(frameData, 5);
-                // data[20] is assumed to be the "Course and Status" byte based on GT06 protocol variations,
-                // specifically containing hemisphere information (Bit 2 for Latitude, Bit 3 for Longitude).
-                // This byte is located between the 1-byte Speed field (data[19]) and the 2-byte Bearing field (data[21-22]).
-                byte statusByte = frameData[20];
-                location.Latitude = ExtractCoordinate(frameData, 11, true, statusByte);
-                location.Longitude = ExtractCoordinate(frameData, 15, false, statusByte);
+                if (!TryExtractTimestamp(frameData, 4, out DateTime timestamp))
+                {
+                    return ParseResult<LocationData>.Failure(
+                        "INVALID_TIMESTAMP",
+                        "GT06 timestamp is not a valid date and time",
+                        4,
+                        ProtocolType.GT06
+                    );
+                }
+
+                location.Timestamp = timestamp;
+                ushort courseStatus = (ushort)((frameData[20] << 8) | frameData[21]);
+                location.Latitude = ExtractCoordinate(frameData, 11, true, courseStatus);
+                location.Longitude = ExtractCoordinate(frameData, 15, false, courseStatus);
                 location.Speed = ExtractSpeed(frameData, 19);
-                location.Bearing = ExtractBearing(frameData, 21);
+                location.Bearing = courseStatus & 0x03FF;
                 location.SatelliteCount = frameData[23];
             }
             else
@@ -234,51 +244,44 @@ public class Gt06ProtocolParser : IFrameParser<LocationData>, IProtocolParser
         return calculatedChecksum == expectedChecksum;
     }
 
-    private string ExtractDeviceId(ReadOnlySpan<byte> frameData)
+    private bool TryExtractTimestamp(ReadOnlySpan<byte> frameData, int offset, out DateTime timestamp)
     {
-        if (frameData.Length >= 9)
+        // GT06 timestamp format: year (years since 2000), month, day, hour, minute, second
+        int year = 2000 + frameData[offset];
+        int month = frameData[offset + 1];
+        int day = frameData[offset + 2];
+        int hour = frameData[offset + 3];
+        int minute = frameData[offset + 4];
+        int second = frameData[offset + 5];
+
+        if (month < 1 || month > 12 || day < 1 || day > DateTime.DaysInMonth(year, month)
+            || hour > 23 || minute > 59 || second > 59)
         {
-            // Device ID is 5 ASCII characters starting at index 4
-            Span<char> deviceIdChars = stackalloc char[5];
-            for (int i = 0; i < 5; i++)
-            {
-                deviceIdChars[i] = (char)frameData[4 + i];
-            }
-            return new string(deviceIdChars).TrimEnd('\0');
+            timestamp = default;
+            return false;
         }
-        return "unknown";
+
+        timestamp = new DateTime(year, month, day, hour, minute, second, DateTimeKind.Utc);
+        return true;
     }
 
-    private DateTime ExtractTimestamp(ReadOnlySpan<byte> frameData, int offset)
+    private double ExtractCoordinate(ReadOnlySpan<byte> frameData, int offset, bool isLatitude, ushort courseStatus)
     {
-        // GT06 timestamp format: year (offset), month (offset+1), day (offset+2),
-        // hour (offset+3), minute (offset+4), second (offset+5)
-        var year = 2000 + frameData[offset];
-        var month = frameData[offset + 1];
-        var day = frameData[offset + 2];
-        var hour = frameData[offset + 3];
-        var minute = frameData[offset + 4];
-        var second = frameData[offset + 5];
-        return new DateTime(year, month, day, hour, minute, second, DateTimeKind.Utc);
-    }
-
-    private double ExtractCoordinate(ReadOnlySpan<byte> frameData, int offset, bool isLatitude, byte statusByte)
-    {
-        // GT06 coordinates are stored as 4-byte unsigned integers representing 1/1000000 degrees
+        // GT06 coordinates are stored as 4-byte unsigned integers representing 1/1800000 degrees (30000 * 60)
         uint raw = (uint)((frameData[offset] << 24) | (frameData[offset + 1] << 16) | (frameData[offset + 2] << 8) | frameData[offset + 3]);
-        double degrees = raw / 1_000_000.0;
+        double degrees = raw / 1_800_000.0;
 
         if (isLatitude)
         {
-            // Bit 2: Latitude Hemisphere (0: South, 1: North)
-            bool isNorth = (statusByte & 0b00000100) != 0;
+            // Bit 10 of course/status: latitude hemisphere (1: North, 0: South)
+            bool isNorth = (courseStatus & 0x0400) != 0;
             if (!isNorth)
                 degrees = -degrees;
         }
         else
         {
-            // Bit 3: Longitude Hemisphere (0: East, 1: West)
-            bool isWest = (statusByte & 0b00001000) != 0;
+            // Bit 11 of course/status: longitude hemisphere (1: West, 0: East)
+            bool isWest = (courseStatus & 0x0800) != 0;
             if (isWest)
                 degrees = -degrees;
         }
@@ -288,15 +291,7 @@ public class Gt06ProtocolParser : IFrameParser<LocationData>, IProtocolParser
 
     private double ExtractSpeed(ReadOnlySpan<byte> frameData, int offset)
     {
-        // Speed is stored as 2-byte unsigned integer representing 0.1 knots
-        ushort speedRaw = (ushort)((frameData[offset] << 8) | frameData[offset + 1]);
-        return speedRaw * 0.1 * 1.852; // Convert to km/h
-    }
-
-    private double ExtractBearing(ReadOnlySpan<byte> frameData, int offset)
-    {
-        // Bearing is stored as 2-byte unsigned integer representing 0.1 degrees
-        ushort bearingRaw = (ushort)((frameData[offset] << 8) | frameData[offset + 1]);
-        return bearingRaw / 10.0;
+        // Speed is a 1-byte unsigned integer in km/h
+        return frameData[offset];
     }
 }
