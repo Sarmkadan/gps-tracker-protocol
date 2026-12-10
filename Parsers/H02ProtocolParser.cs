@@ -10,6 +10,7 @@ namespace GpsTrackerProtocol.Parsers;
 
 using GpsTrackerProtocol.Domain;
 using GpsTrackerProtocol.Domain.Models;
+using GpsTrackerProtocol.Utilities;
 using GpsTrackerProtocol;
 
 /// <summary>
@@ -85,29 +86,42 @@ public class H02ProtocolParser : IFrameParser<LocationData>, IProtocolParser
 
             if (frameStr.StartsWith(ProtocolConstants.H02_HQ_START_MARKER))
             {
-                // *HQ,{IMEI},V1,{HHMMSS},{lat},{NS},{lon},{EW},{speed},{bearing},{DDMMYY},...
-                if (parts.Length >= 10)
+                // *HQ,{IMEI},V1,{HHMMSS},[{A|V},]{lat},{NS},{lon},{EW},{speed_knots},{bearing},{DDMMYY},...#
+                // The validity flag is optional; a 'V' flag means the fix is invalid.
+                string hqBody = frameStr.TrimEnd().TrimEnd('#');
+                var hqParts = hqBody.Split(',');
+                int shift = hqParts.Length > 4 && (hqParts[4] == "A" || hqParts[4] == "V") ? 1 : 0;
+
+                if (shift == 1 && hqParts[4] == "V")
                 {
-                    // Parse timestamp: DDMMYY + HHMMSS
-                    if (parts.Length > 10 && parts[10].Length >= 6 && parts[3].Length >= 6)
+                    return ParseResult<LocationData>.Failure(
+                        "INVALID_FIX",
+                        "H02 frame reports no valid GPS fix (validity flag V)",
+                        0,
+                        ProtocolType.H02
+                    );
+                }
+
+                if (hqParts.Length >= 10 + shift)
+                {
+                    // Parse timestamp: DDMMYY + HHMMSS; keep receive time if the date is unparseable
+                    int dateIndex = 10 + shift;
+                    if (hqParts.Length > dateIndex && hqParts[dateIndex].Length >= 6 && hqParts[3].Length >= 6)
                     {
-                        string datePart = parts[10][..6];
-                        string timePart = parts[3][..6];
-                        try
+                        string datePart = hqParts[dateIndex][..6];
+                        string timePart = hqParts[3][..6];
+                        if (DateTime.TryParseExact(datePart + timePart, "ddMMyyHHmmss", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var timestamp))
                         {
-                            location.Timestamp = DateTime.ParseExact(datePart + timePart, "ddMMyyHHmmss", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal);
-                        }
-                        catch
-                        {
-                            // If parsing fails, keep current time
+                            location.Timestamp = timestamp;
                         }
                     }
 
-                    location.Latitude = ParseCoordinate(parts[4], parts[5]);
-                    // Use the E/W indicator at parts[7], not parts[6] which is the longitude value.
-                    location.Longitude = ParseCoordinate(parts[6], parts[7]);
-                    location.Speed = double.Parse(parts[8], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);
-                    location.Bearing = double.Parse(parts[9], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);
+                    location.Latitude = ParseCoordinate(hqParts[4 + shift], hqParts[5 + shift]);
+                    // Use the E/W indicator, not the longitude value that precedes it.
+                    location.Longitude = ParseCoordinate(hqParts[6 + shift], hqParts[7 + shift]);
+                    // H02 reports speed in knots; LocationData.Speed is km/h.
+                    location.Speed = GpsUtilities.KnotsToKmh(double.Parse(hqParts[8 + shift], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture));
+                    location.Bearing = double.Parse(hqParts[9 + shift], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);
                 }
             }
             else if (parts.Length >= 9)
@@ -117,13 +131,9 @@ public class H02ProtocolParser : IFrameParser<LocationData>, IProtocolParser
                 if (parts.Length > 9 && parts[9].Length >= 6)
                 {
                     string datePart = parts[9][..6];
-                    try
+                    if (DateTime.TryParseExact(datePart + timeStr, "ddMMyyHHmmss", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var timestamp))
                     {
-                        location.Timestamp = DateTime.ParseExact(datePart + timeStr, "ddMMyyHHmmss", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal);
-                    }
-                    catch
-                    {
-                        // If parsing fails, keep current time
+                        location.Timestamp = timestamp;
                     }
                 }
 
@@ -204,6 +214,12 @@ public class H02ProtocolParser : IFrameParser<LocationData>, IProtocolParser
     private bool ValidateChecksum(ReadOnlySpan<byte> frameData)
     {
         string frameStr = System.Text.Encoding.ASCII.GetString(frameData).Trim();
+
+        // *HQ frames carry no XOR checksum; only '$' sentences are checked.
+        if (frameStr.StartsWith(ProtocolConstants.H02_HQ_START_MARKER))
+        {
+            return true;
+        }
 
         // H02 protocol is typically NMEA-like with a checksum after '*'
         int startDelimiterIndex = frameStr.IndexOf('$');
