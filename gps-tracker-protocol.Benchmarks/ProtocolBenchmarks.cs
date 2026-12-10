@@ -1,5 +1,7 @@
 using BenchmarkDotNet.Attributes;
 using BenchmarkDotNet.Diagnosers;
+using GpsTrackerProtocol.Configuration;
+using GpsTrackerProtocol.Domain.Enums;
 using GpsTrackerProtocol.Domain.Models;
 using GpsTrackerProtocol.Services;
 using Microsoft.Extensions.DependencyInjection;
@@ -99,7 +101,10 @@ public class ProtocolBenchmarks
     [GlobalCleanup]
     public void Cleanup()
     {
-        _provider?.Dispose();
+        if (_provider is IDisposable disposable)
+        {
+            disposable.Dispose();
+        }
     }
 
     /// <summary>
@@ -230,12 +235,7 @@ public class ProtocolBenchmarks
     [Benchmark]
     public async Task Generate_Device_Analytics()
     {
-        var dateRange = new DateRange
-        {
-            Start = DateTime.UtcNow.AddDays(-7),
-            End = DateTime.UtcNow
-        };
-        await _analyticsService.GetDeviceAnalyticsAsync(_testDevice.Id, dateRange).ConfigureAwait(false);
+        await _analyticsService.GetDeviceAnalyticsAsync(_testDevice.Id).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -246,12 +246,7 @@ public class ProtocolBenchmarks
     [Benchmark]
     public async Task Generate_Fleet_Analytics()
     {
-        var dateRange = new DateRange
-        {
-            Start = DateTime.UtcNow.AddDays(-7),
-            End = DateTime.UtcNow
-        };
-        await _analyticsService.GetFleetAnalyticsAsync(dateRange).ConfigureAwait(false);
+        await _analyticsService.GetFleetAnalyticsAsync().ConfigureAwait(false);
     }
 
     /// <summary>
